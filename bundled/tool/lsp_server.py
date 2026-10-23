@@ -34,6 +34,7 @@ update_sys_path(
 # **********************************************************
 # Imports needed for the language server goes below this.
 # **********************************************************
+
 import lsp_jsonrpc as jsonrpc
 import lsp_utils as utils
 import lsprotocol.types as lsp
@@ -54,221 +55,372 @@ LSP_SERVER = LanguageServer(
 # Tool specific code begins
 # **********************************************************
 
-# Reference:
-#  LS Protocol:
-#  https://microsoft.github.io/language-server-protocol/specifications/specification-3-16/
-#
-#  Sample implementations:
-#  Pylint: https://github.com/microsoft/vscode-pylint/blob/main/bundled/tool
-#  Black: https://github.com/microsoft/vscode-black-formatter/blob/main/bundled/tool
-#  isort: https://github.com/microsoft/vscode-isort/blob/main/bundled/tool
 
 TOOL_MODULE = "python-style-checker"
 TOOL_DISPLAY = "Python Style Checker"
-TOOL_ARGS = []  # default args always passed
 
 
 
 # === Imports ===
 
 import autopep8
-import docformatter
 import isort
+import subprocess
+import re
 import difflib
 
+
+
+# === Config & Constants ===
+
+PYDOCFORMATTER_ARGS = [
+    '--tab-width', '4',
+    '--close-quotes-on-newline',
+    '--pre-summary-newline',
+    '--no-final-period'
+]
+
+PYDOCFORMATTER_ARGS = [
+    '--style', 'numpydoc',
+    '--no-final-period',
+    '--write',
+]
+
+AUTOPEP8_ARGS = {
+    'aggressive': 3,
+    'experimental': True,
+    'ignore': ['E401', 'E402', 'E303']
+}
+
+ISORT_ARGS = isort.Config(
+    balanced_wrapping=True,
+    float_to_top=False,
+    line_length=79,
+    include_trailing_comma=True,
+    use_parentheses=True,
+    ensure_newline_before_comments=True,
+)
+
+GEN_HEADER_REGEX = re.compile(
+    r'(?:# *===(.*)===)',
+)
 
 
 # === Helpers ===
 
 def get_text_doc(
-        params: lsp.DidOpenTextDocumentParams
-    ) -> workspace.TextDocument:
-    """simplifies getting a text document"""
-    return LSP_SERVER.workspace.get_text_document(params.text_document.uri)
+    uri: str
+) -> workspace.TextDocument:
+    """
+    Simplifies getting a text document
+
+    Parameters
+    ----------
+    uri : str
+        The document URI
+
+    Returns
+    -------
+    workspace.TextDocument
+        The requested text document
+    """
+    return LSP_SERVER.workspace.get_text_document(uri)
 
 
 def pub_diagnostics(
-        uri: str,
-        diagnostics: list[lsp.Diagnostic]
-    ) -> None:
-    """Simplifies publishing text document diagnostics"""
+    uri: str,
+    diagnostics: list[lsp.Diagnostic]
+) -> None:
+    """
+    Simplifies publishing text document diagnostics
+
+    Parameters
+    ----------
+    uri : str
+        The document URI
+    diagnostics : list[lsp.Diagnostic]
+        The diagnostics to publish
+    """
     LSP_SERVER.text_document_publish_diagnostics(
         lsp.PublishDiagnosticsParams(uri, diagnostics)
     )
+
+def gen_diagnostic(
+    start: lsp.Position,
+    end: lsp.Position,
+    message: str,
+    severity: lsp.DiagnosticSeverity
+) -> lsp.Diagnostic:
+    """
+    Simplifies generating a diagnostic
+
+    Parameters
+    ----------
+    start : lsp.Position
+        The diagnostic's start position
+    end : lsp.Position
+        The diagnostic's end position
+    message : str
+        The diagnostic's message
+    severity : lsp.DiagnosticSeverity
+        The diagnostic's severity
+
+    Returns
+    -------
+    lsp.Diagnostic
+        The generated diagnostic
+    """
+    return lsp.Diagnostic(
+        range=lsp.Range(start, end),
+        message=message,
+        severity=severity,
+        source=TOOL_MODULE
+    )
+
+
+def log_msg(
+    message: str,
+    msg_type: lsp.MessageType
+) -> None:
+    """
+    Logs a message to the extension's output window
+
+    Parameters
+    ----------
+    message : str
+        The message to log
+    msg_type : lsp.MessageType
+        The message type
+    """
+    LSP_SERVER.window_log_message(
+        lsp.LogMessageParams(msg_type, message)
+    )
+
 
 # **********************************************************
 # Linting features start here
 # **********************************************************
 
-#  See `pylint` implementation for a full featured linter extension:
-#  Pylint: https://github.com/microsoft/vscode-pylint/blob/main/bundled/tool
 
+
+# === Actions ===
 
 @LSP_SERVER.feature(lsp.TEXT_DOCUMENT_DID_OPEN)
 def did_open(params: lsp.DidOpenTextDocumentParams) -> None:
     """LSP handler for textDocument/didOpen request."""
-    document = get_text_doc(params)
-    diagnostics = _linting_helper(document)
-
+    document = get_text_doc(params.text_document.uri)
+    diagnostics = _check_style_diagnostics(document)
     pub_diagnostics(document.uri, diagnostics)
 
 
 @LSP_SERVER.feature(lsp.TEXT_DOCUMENT_DID_SAVE)
 def did_save(params: lsp.DidSaveTextDocumentParams) -> None:
     """LSP handler for textDocument/didSave request."""
-    document = LSP_SERVER.workspace.get_text_document(params.text_document.uri)
-    diagnostics = _linting_helper(document)
+    document = get_text_doc(params.text_document.uri)
+    diagnostics = _check_style_diagnostics(document)
+    pub_diagnostics(document.uri, diagnostics)
 
+
+@LSP_SERVER.feature(lsp.TEXT_DOCUMENT_DID_CHANGE)
+def did_change(params: lsp.DidChangeTextDocumentParams) -> None:
+    """LSP handler for textDocument/didChange request."""
+    document = get_text_doc(params.text_document.uri)
+    diagnostics = _check_style_diagnostics(document)
     pub_diagnostics(document.uri, diagnostics)
 
 
 @LSP_SERVER.feature(lsp.TEXT_DOCUMENT_DID_CLOSE)
 def did_close(params: lsp.DidCloseTextDocumentParams) -> None:
     """LSP handler for textDocument/didClose request."""
-    document = LSP_SERVER.workspace.get_text_document(params.text_document.uri)
-
-    # Publishing empty diagnostics to clear the entries for this file.
+    document = get_text_doc(params.text_document.uri)
     pub_diagnostics(document.uri, [])
 
 
-def _linting_helper(document: workspace.TextDocument) -> list[lsp.Diagnostic]:
-    # TODO: Determine if your tool supports passing file content via stdin.
-    # If you want to support linting on change then your tool will need to
-    # support linting over stdin to be effective. Read, and update
-    # _run_tool_on_document and _run_tool functions as needed for your project.
-    result = _run_tool_on_document(document)
-    if result:
-        return _parse_output_using_regex(result.stdout)
-    return []
+def _check_style_diagnostics(document: workspace.TextDocument) -> list[lsp.Diagnostic]:
+    """Generate diagnostics for style issues."""
+    original = document.source
+    formatted = autopep8.fix_code(original, AUTOPEP8_ARGS)
 
+    diagnostics = []
+    original_lines = original.splitlines()
+    formatted_lines = formatted.splitlines()
 
-# TODO: If your linter outputs in a known format like JSON, then parse
-# accordingly. But incase you need to parse the output using RegEx here
-# is a helper you can work with.
-TOOL_ARGS += ["--format='%(row)d,%(col)d,%(code).1s,%(code)s:%(text)s'"]
-DIAGNOSTIC_RE = re.compile(r"(?P<line>\d+),(?P<column>-?\d+),(?P<type>\w+),(?P<code>\w+\d+):(?P<message>[^\r\n]*)")
+    # Use Differ for line-level changes
+    differ = difflib.Differ()
+    diff = list(differ.compare(original_lines, formatted_lines))
 
+    original_line_num = 0
+    formatted_line_num = 0
 
-def _parse_output_using_regex(content: str) -> list[lsp.Diagnostic]:
-    lines: list[str] = content.splitlines()
-    diagnostics: list[lsp.Diagnostic] = []
+    for line in diff:
+        if line.startswith('  '):  # Unchanged line - check character differences
+            orig = original_lines[original_line_num] if original_line_num < len(original_lines) else ''
+            fmt = formatted_lines[formatted_line_num] if formatted_line_num < len(formatted_lines) else ''
 
-    # TODO: Determine if your linter reports line numbers starting at 1 (True) or 0 (False).
-    line_at_1 = True
-    # TODO: Determine if your linter reports column numbers starting at 1 (True) or 0 (False).
-    column_at_1 = True
+            if orig != fmt:
+                matcher = difflib.SequenceMatcher(None, orig, fmt)
+                for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+                    if tag in ('delete', 'replace', 'insert'):
+                        diagnostics.append(gen_diagnostic(
+                            start=lsp.Position(line=original_line_num, character=i1),
+                            end=lsp.Position(line=original_line_num, character=max(i2, i1 + 1)),
+                            message=f"Style: expected '{fmt[j1:j2]}'" if tag == 'insert' else f"Style: remove '{orig[i1:i2]}'",
+                            severity=lsp.DiagnosticSeverity.Warning
+                        ))
 
-    line_offset = 1 if line_at_1 else 0
-    col_offset = 1 if column_at_1 else 0
-    for line in lines:
-        if line.startswith("'") and line.endswith("'"):
-            line = line[1:-1]
-        match = DIAGNOSTIC_RE.match(line)
-        if match:
-            data = match.groupdict()
-            position = lsp.Position(
-                line=max([int(data["line"]) - line_offset, 0]),
-                character=int(data["column"]) - col_offset,
-            )
-            diagnostic = lsp.Diagnostic(
-                range=lsp.Range(
-                    start=position,
-                    end=position,
-                ),
-                message=data.get("message", ''),
-                severity=_get_severity([data["code"], data["type"]]),
-                code=data["code"],
-                source=TOOL_MODULE,
-            )
-            diagnostics.append(diagnostic)
+            original_line_num += 1
+            formatted_line_num += 1
+
+        elif line.startswith('- '):  # Line should be removed
+            diagnostics.append(gen_diagnostic(
+                start=lsp.Position(line=original_line_num, character=0),
+                end=lsp.Position(line=original_line_num, character=len(line[2:])),
+                message="Style: remove this line",
+                severity=lsp.DiagnosticSeverity.Information
+            ))
+            original_line_num += 1
+
+        elif line.startswith('+ '):  # Line should be added
+            # Show diagnostic on the line before where it should be inserted
+            insert_line = max(0, original_line_num - 1)
+            diagnostics.append(gen_diagnostic(
+                start=lsp.Position(line=insert_line, character=0),
+                end=lsp.Position(line=insert_line, character=1),
+                message=f"Style: add blank line after this" if line[2:].strip() == '' else f"Style: add line: {line[2:][:50]}",
+                severity=lsp.DiagnosticSeverity.Hint
+            ))
+            formatted_line_num += 1
 
     return diagnostics
 
+def run_pydocformatter(document: str) -> str:
+    """
+    Passes `document` through pydocstringformatter using subprocess,
+    because that's easier than using the lib for some reason smh
 
-# TODO: if you want to handle setting specific severity for your linter
-# in a user configurable way, then look at look at how it is implemented
-# for `pylint` extension from our team.
-# Pylint: https://github.com/microsoft/vscode-pylint
-# Follow the flow of severity from the settings in package.json to the server.
-def _get_severity(*_codes: list[str]) -> lsp.DiagnosticSeverity:
-    # TODO: All reported issues from linter are treated as warning.
-    # change it as appropriate for your linter.
-    return lsp.DiagnosticSeverity.Warning
+    Parameters
+    ----------
+    document : str
+        The document to format
+
+    Returns
+    -------
+    str
+        The formatted document
+    """
+
+    df_result = subprocess.run(
+        ['pydocstringformatter', *PYDOCFORMATTER_ARGS, document],
+        capture_output=True, text=True
+    )
+
+    if df_result.returncode not in (0, 32):
+        print(f'Docformatter failed with return code {df_result.returncode}')
+        print(f'Stdout: {df_result.stdout}')
+        print(f'Stderr: {df_result.stderr}')
+        print(f'Command: {["pydocstringformatter", *PYDOCFORMATTER_ARGS]}')
+
+
+    return open(document, 'r').read()
+
+
+def check_header_comments(document: str) -> str:
+    """
+    Checks for header comments and ensures proper spacing
+    """
+    lines = document.splitlines()
+    modified: list[str] = []
+
+    # process document
+    for line in lines:
+        if line.startswith('#') and (m := GEN_HEADER_REGEX.fullmatch(line)):
+            # ensure 3 blank lines before header,
+            # as long as we're not at the beginning
+            to_add = 0
+            if len(modified) > 3:
+                for i in range(1,4):
+                    if modified[-i].strip() != '':
+                        to_add += 1
+
+                modified.extend(
+                    [''] * to_add
+                )
+
+            modified.append(f'# === {m[1].strip()} ===')
+        else:
+            modified.append(line)
+
+    # ensure file ends with a newline (removed somewhere)
+    if lines[-1] != '':
+        return '\n'.join(modified) + '\n'
+    return '\n'.join(modified)
+
+
+def _check_style(document: str) -> list[dict[str, Any]]:
+    """
+    Enforces pep8 & 257 on a python document
+    """
+
+    modified = ''
+
+
+    # === Process file ===
+
+    modified = autopep8.fix_code(document, AUTOPEP8_ARGS)
+    with open('_autopep8.py', 'w') as f: f.write(modified)
+    with open('_docformatter.py', 'w') as f: f.write(modified)
+
+    modified = run_pydocformatter('_docformatter.py')
+
+    modified = isort.code(modified, config=ISORT_ARGS)
+    with open('_isort.py', 'w') as f: f.write(modified)
+
+    modified = check_header_comments(modified)
+    with open('_headered.py', 'w') as f: f.write(modified)
+
+
+    # === Generate diagnostics ===
+
+    text, modified = document.splitlines(), modified.splitlines()
+    diff = list(difflib.Differ().compare(text, modified))
+    linen = 1
+    diagnostics = []
+
+    for i, line in enumerate(diff):
+        # allow line ignore
+        if line.endswith('PSC: ignore'):
+            continue
+
+        # append
+        if line.startswith('+ '):
+            diagnostics.append({
+                'start': [i, 0],
+                'end': [i, len(line[2:])],
+                'text': line[2:].rstrip(),
+                'type': 'append'
+            })
+            linen += 1
+
+        # remove
+        elif line.startswith('- '):
+            diagnostics.append({
+                'start': [i, 0],
+                'end': [i, len(line)],
+                'text': line[2:].rstrip(),
+                'type': 'remove'
+            })
+            linen += 1
+
+        elif line.startswith('  '):
+            linen += 1
+
+    return diagnostics
 
 
 # **********************************************************
 # Linting features end here
 # **********************************************************
 
-# TODO: If your tool is a formatter then update this section.
-# Delete "Formatting features" section if your tool is NOT a
-# formatter.
-# **********************************************************
-# Formatting features start here
-# **********************************************************
-#  Sample implementations:
-#  Black: https://github.com/microsoft/vscode-black-formatter/blob/main/bundled/tool
-
-
-@LSP_SERVER.feature(lsp.TEXT_DOCUMENT_FORMATTING)
-def formatting(params: lsp.DocumentFormattingParams) -> list[lsp.TextEdit] | None:
-    """LSP handler for textDocument/formatting request."""
-    # If your tool is a formatter you can use this handler to provide
-    # formatting support on save. You have to return an array of lsp.TextEdit
-    # objects, to provide your formatted results.
-
-    document = LSP_SERVER.workspace.get_text_document(params.text_document.uri)
-    edits = _formatting_helper(document)
-    if edits:
-        return edits
-
-    # NOTE: If you provide [] array, VS Code will clear the file of all contents.
-    # To indicate no changes to file return None.
-    return None
-
-
-def _formatting_helper(document: workspace.TextDocument) -> list[lsp.TextEdit] | None:
-    # TODO: For formatting on save support the formatter you use must support
-    # formatting via stdin.
-    # Read, and update_run_tool_on_document and _run_tool functions as needed
-    # for your formatter.
-    result = _run_tool_on_document(document, use_stdin=True)
-    if result:
-        new_source = _match_line_endings(document, result.stdout)
-        return [
-            lsp.TextEdit(
-                range=lsp.Range(
-                    start=lsp.Position(line=0, character=0),
-                    end=lsp.Position(line=len(document.lines), character=0),
-                ),
-                new_text=new_source,
-            )
-        ]
-    return None
-
-
-def _get_line_endings(lines: list[str]) -> str | None:
-    """Returns line endings used in the text."""
-    try:
-        if lines[0][-2:] == "\r\n":
-            return "\r\n"
-        return "\n"
-    except Exception:  # pylint: disable=broad-except
-        return None
-
-
-def _match_line_endings(document: workspace.TextDocument, text: str) -> str:
-    """Ensures that the edited text line endings matches the document line endings."""
-    expected = _get_line_endings(document.source.splitlines(keepends=True))
-    actual = _get_line_endings(text.splitlines(keepends=True))
-    if actual == expected or actual is None or expected is None:
-        return text
-    return text.replace(actual, expected)
-
-
-# **********************************************************
-# Formatting features ends here
-# **********************************************************
 
 
 # **********************************************************
@@ -337,283 +489,37 @@ def _update_workspace_settings(settings):
         }
 
 
-def _get_settings_by_path(file_path: pathlib.Path):
-    workspaces = {s["workspaceFS"] for s in WORKSPACE_SETTINGS.values()}
-
-    while file_path != file_path.parent:
-        str_file_path = str(file_path)
-        if str_file_path in workspaces:
-            return WORKSPACE_SETTINGS[str_file_path]
-        file_path = file_path.parent
-
-    setting_values = list(WORKSPACE_SETTINGS.values())
-    return setting_values[0]
-
-
-def _get_document_key(document: workspace.TextDocument):
-    if WORKSPACE_SETTINGS:
-        document_workspace = pathlib.Path(document.path)
-        workspaces = {s["workspaceFS"] for s in WORKSPACE_SETTINGS.values()}
-
-        # Find workspace settings for the given file.
-        while document_workspace != document_workspace.parent:
-            if str(document_workspace) in workspaces:
-                return str(document_workspace)
-            document_workspace = document_workspace.parent
-
-    return None
-
-
-def _get_settings_by_document(document: workspace.TextDocument | None):
-    if document is None or document.path is None:
-        return list(WORKSPACE_SETTINGS.values())[0]
-
-    key = _get_document_key(document)
-    if key is None:
-        # This is either a non-workspace file or there is no workspace.
-        key = os.fspath(pathlib.Path(document.path).parent)
-        return {
-            "cwd": key,
-            "workspaceFS": key,
-            "workspace": uris.from_fs_path(key),
-            **_get_global_defaults(),
-        }
-
-    return WORKSPACE_SETTINGS[str(key)]
-
-
-# *****************************************************
-# Internal execution APIs.
-# *****************************************************
-def _run_tool_on_document(
-    document: workspace.TextDocument,
-    use_stdin: bool = False,
-    extra_args: Optional[Sequence[str]] = None,
-) -> utils.RunResult | jsonrpc.RpcRunResult | None:
-    """Runs tool on the given document.
-
-    if use_stdin is true then contents of the document is passed to the
-    tool via stdin.
-    """
-    if extra_args is None:
-        extra_args = []
-    if str(document.uri).startswith("vscode-notebook-cell"):
-        # TODO: Decide on if you want to skip notebook cells.
-        # Skip notebook cells
-        return None
-
-    if utils.is_stdlib_file(document.path):
-        # TODO: Decide on if you want to skip standard library files.
-        # Skip standard library python files.
-        return None
-
-    # deep copy here to prevent accidentally updating global settings.
-    settings = copy.deepcopy(_get_settings_by_document(document))
-
-    code_workspace = settings["workspaceFS"]
-    cwd = settings["cwd"]
-
-    use_path = False
-    use_rpc = False
-    if settings["path"]:
-        # 'path' setting takes priority over everything.
-        use_path = True
-        argv = settings["path"]
-    elif settings["interpreter"] and not utils.is_current_interpreter(
-        settings["interpreter"][0]
-    ):
-        # If there is a different interpreter set use JSON-RPC to the subprocess
-        # running under that interpreter.
-        argv = [TOOL_MODULE]
-        use_rpc = True
-    else:
-        # if the interpreter is same as the interpreter running this
-        # process then run as module.
-        argv = [TOOL_MODULE]
-
-    argv += TOOL_ARGS + settings["args"] + extra_args
-
-    if use_stdin:
-        # TODO: update these to pass the appropriate arguments to provide document contents
-        # to tool via stdin.
-        # For example, for pylint args for stdin looks like this:
-        #     pylint --from-stdin <path>
-        # Here `--from-stdin` path is used by pylint to make decisions on the file contents
-        # that are being processed. Like, applying exclusion rules.
-        # It should look like this when you pass it:
-        #     argv += ["--from-stdin", document.path]
-        # Read up on how your tool handles contents via stdin. If stdin is not supported use
-        # set use_stdin to False, or provide path, what ever is appropriate for your tool.
-        argv += []
-    else:
-        argv += [document.path]
-
-    if use_path:
-        # This mode is used when running executables.
-        log_to_output(" ".join(argv))
-        log_to_output(f"CWD Server: {cwd}")
-        result = utils.run_path(
-            argv=argv,
-            use_stdin=use_stdin,
-            cwd=cwd,
-            source=document.source.replace("\r\n", "\n"),
-        )
-        if result.stderr:
-            log_to_output(result.stderr)
-    elif use_rpc:
-        # This mode is used if the interpreter running this server is different from
-        # the interpreter used for running this server.
-        log_to_output(" ".join(settings["interpreter"] + ["-m"] + argv))
-        log_to_output(f"CWD Linter: {cwd}")
-
-        result = jsonrpc.run_over_json_rpc(
-            workspace=code_workspace,
-            interpreter=settings["interpreter"],
-            module=TOOL_MODULE,
-            argv=argv,
-            use_stdin=use_stdin,
-            cwd=cwd,
-            source=document.source,
-        )
-        if result.exception:
-            log_error(result.exception)
-            result = utils.RunResult(result.stdout, result.stderr)
-        elif result.stderr:
-            log_to_output(result.stderr)
-    else:
-        # In this mode the tool is run as a module in the same process as the language server.
-        log_to_output(" ".join([sys.executable, "-m"] + argv))
-        log_to_output(f"CWD Linter: {cwd}")
-        # This is needed to preserve sys.path, in cases where the tool modifies
-        # sys.path and that might not work for this scenario next time around.
-        with utils.substitute_attr(sys, "path", sys.path[:]):
-            try:
-                # TODO: `utils.run_module` is equivalent to running `python -m python-style-checker`.
-                # If your tool supports a programmatic API then replace the function below
-                # with code for your tool. You can also use `utils.run_api` helper, which
-                # handles changing working directories, managing io streams, etc.
-                # Also update `_run_tool` function and `utils.run_module` in `lsp_runner.py`.
-                result = utils.run_module(
-                    module=TOOL_MODULE,
-                    argv=argv,
-                    use_stdin=use_stdin,
-                    cwd=cwd,
-                    source=document.source,
-                )
-            except Exception:
-                log_error(traceback.format_exc(chain=True))
-                raise
-        if result.stderr:
-            log_to_output(result.stderr)
-
-    log_to_output(f"{document.uri} :\r\n{result.stdout}")
-    return result
-
-
-def _run_tool(extra_args: Sequence[str]) -> utils.RunResult | jsonrpc.RpcRunResult:
-    """Runs tool."""
-    # deep copy here to prevent accidentally updating global settings.
-    settings = copy.deepcopy(_get_settings_by_document(None))
-
-    code_workspace = settings["workspaceFS"]
-    cwd = settings["workspaceFS"]
-
-    use_path = False
-    use_rpc = False
-    if len(settings["path"]) > 0:
-        # 'path' setting takes priority over everything.
-        use_path = True
-        argv = settings["path"]
-    elif len(settings["interpreter"]) > 0 and not utils.is_current_interpreter(
-        settings["interpreter"][0]
-    ):
-        # If there is a different interpreter set use JSON-RPC to the subprocess
-        # running under that interpreter.
-        argv = [TOOL_MODULE]
-        use_rpc = True
-    else:
-        # if the interpreter is same as the interpreter running this
-        # process then run as module.
-        argv = [TOOL_MODULE]
-
-    argv += extra_args
-
-    if use_path:
-        # This mode is used when running executables.
-        log_to_output(" ".join(argv))
-        log_to_output(f"CWD Server: {cwd}")
-        result = utils.run_path(argv=argv, use_stdin=True, cwd=cwd)
-        if result.stderr:
-            log_to_output(result.stderr)
-    elif use_rpc:
-        # This mode is used if the interpreter running this server is different from
-        # the interpreter used for running this server.
-        log_to_output(" ".join(settings["interpreter"] + ["-m"] + argv))
-        log_to_output(f"CWD Linter: {cwd}")
-        result = jsonrpc.run_over_json_rpc(
-            workspace=code_workspace,
-            interpreter=settings["interpreter"],
-            module=TOOL_MODULE,
-            argv=argv,
-            use_stdin=True,
-            cwd=cwd,
-        )
-        if result.exception:
-            log_error(result.exception)
-            result = utils.RunResult(result.stdout, result.stderr)
-        elif result.stderr:
-            log_to_output(result.stderr)
-    else:
-        # In this mode the tool is run as a module in the same process as the language server.
-        log_to_output(" ".join([sys.executable, "-m"] + argv))
-        log_to_output(f"CWD Linter: {cwd}")
-        # This is needed to preserve sys.path, in cases where the tool modifies
-        # sys.path and that might not work for this scenario next time around.
-        with utils.substitute_attr(sys, "path", sys.path[:]):
-            try:
-                # TODO: `utils.run_module` is equivalent to running `python -m python-style-checker`.
-                # If your tool supports a programmatic API then replace the function below
-                # with code for your tool. You can also use `utils.run_api` helper, which
-                # handles changing working directories, managing io streams, etc.
-                # Also update `_run_tool_on_document` function and `utils.run_module` in `lsp_runner.py`.
-                result = utils.run_module(
-                    module=TOOL_MODULE, argv=argv, use_stdin=True, cwd=cwd
-                )
-            except Exception:
-                log_error(traceback.format_exc(chain=True))
-                raise
-        if result.stderr:
-            log_to_output(result.stderr)
-
-    log_to_output(f"\r\n{result.stdout}\r\n")
-    return result
-
-
 # *****************************************************
 # Logging and notification.
 # *****************************************************
 def log_to_output(
     message: str, msg_type: lsp.MessageType = lsp.MessageType.Log
 ) -> None:
-    LSP_SERVER.show_message_log(message, msg_type)
+    log_msg(message, msg_type)
 
 
 def log_error(message: str) -> None:
-    LSP_SERVER.show_message_log(message, lsp.MessageType.Error)
+    log_msg(message, lsp.MessageType.Error)
     if os.getenv("LS_SHOW_NOTIFICATION", "off") in ["onError", "onWarning", "always"]:
-        LSP_SERVER.show_message(message, lsp.MessageType.Error)
+        LSP_SERVER.window_show_message(
+            lsp.ShowMessageParams(lsp.MessageType.Error, message)
+        )
 
 
 def log_warning(message: str) -> None:
-    LSP_SERVER.show_message_log(message, lsp.MessageType.Warning)
+    log_msg(message, lsp.MessageType.Warning)
     if os.getenv("LS_SHOW_NOTIFICATION", "off") in ["onWarning", "always"]:
-        LSP_SERVER.show_message(message, lsp.MessageType.Warning)
+        LSP_SERVER.window_show_message(
+            lsp.ShowMessageParams(lsp.MessageType.Warning, message)
+        )
 
 
 def log_always(message: str) -> None:
-    LSP_SERVER.show_message_log(message, lsp.MessageType.Info)
+    log_msg(message, lsp.MessageType.Info)
     if os.getenv("LS_SHOW_NOTIFICATION", "off") in ["always"]:
-        LSP_SERVER.show_message(message, lsp.MessageType.Info)
+        LSP_SERVER.window_show_message(
+            lsp.ShowMessageParams(lsp.MessageType.Info, message)
+        )
 
 
 # *****************************************************
